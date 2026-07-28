@@ -8,11 +8,13 @@ intact.
 |---|---|---|
 | [`harden-server.sh`](harden-server.sh) | Debian 11/12, Ubuntu 20.04–24.04 (VM / bare metal) | bash |
 | [`harden-lxc.sh`](harden-lxc.sh) | Proxmox LXC containers — Debian, Ubuntu, Alpine | POSIX sh |
-| [`audit-server.sh`](audit-server.sh) | Read-only posture check for the above (systemd hosts) | bash |
+| [`harden-auditd.sh`](harden-auditd.sh) | auditd rules only — for hosts you don't want to run the full script against | bash |
+| [`audit-server.sh`](audit-server.sh) | Posture check + remediation guidance for the above (systemd hosts) | bash |
 
 All scripts are **idempotent** — safe to re-run at any time; they converge the
 system to the desired state. Every run writes a full transcript (all command
 output, not just status lines) to a log under `/var/log/`.
+`audit-server.sh` changes nothing unless you pass `--remediate`.
 
 ---
 
@@ -30,7 +32,8 @@ sudo ./harden-server.sh --user deploy --pubkey-file ./id_ed25519.pub \
 ssh -p 2222 deploy@<server-ip>
 sudo whoami        # -> root
 
-# 4. Re-check posture any time (or via cron):
+# 4. Re-check posture any time (or via cron) — read-only, prints a fix for
+#    every finding:
 sudo ./audit-server.sh --ssh-port 2222 --user deploy
 ```
 
@@ -187,14 +190,61 @@ them. The script's summary prints this checklist:
 
 ---
 
-## audit-server.sh
+## harden-auditd.sh
 
-Read-only lifecycle audit — verifies everything above is still present and
-*actually running* (e.g. SSH policy is read from the effective `sshd -T`
-output, not just the config file). Makes no changes; cron-friendly.
+Standalone auditd hardening, split out of `harden-server.sh` for hosts you do
+**not** want to run the full hardening script against — an existing production
+box, a Docker/reverse-proxy host, a Proxmox node. It touches auditd and nothing
+else, and it does not install packages.
 
 ```
-sudo ./audit-server.sh [--ssh-port 2222] [--user deploy] [--lynis]
+sudo ./harden-auditd.sh [--quiet-rules] [--immutable] [--no-conf] [--dry-run] [--revert]
+```
+
+| Option | Description |
+|---|---|
+| `--quiet-rules` | Omit the two high-volume rules (`execve` privilege escalation, user file deletions) — use on busy container/CI hosts |
+| `--immutable` | Append `-e 2`: rules cannot change until reboot. Use once the ruleset is stable |
+| `--no-conf` | Don't touch `/etc/audit/auditd.conf` (rules only) |
+| `--dry-run` | Print the ruleset and a diff against the current file; write nothing |
+| `--revert` | Remove the installed rules file and reload |
+
+Writes `/etc/audit/rules.d/hardening.rules` (backing up any previous copy) with
+watches on identity files, sudoers, sshd config, PAM, login records, privileged
+commands, module loading, time changes, network config, and firewall/security
+tooling config. Also raises audit log retention to 5 × 50 MB, since Debian's
+stock 5 × 8 MB is a few hours on a busy host.
+
+Three things it handles that a hand-rolled `augenrules --load` does not:
+
+- **The "No change" trap.** `augenrules` only reloads when its generated output
+  differs from `/etc/audit/audit.rules`. On a stock Debian box `rules.d/audit.rules`
+  holds only `-D`/`-b`/`-f`, so `augenrules --load` prints `No change`, exits 0,
+  and leaves you with **zero rules**. This script verifies with `auditctl -l`
+  afterwards and falls back to `auditctl -R`.
+- **Modern rule syntax.** Emits `-a always,exit -F path=… -F perm=… -F key=…`
+  rather than legacy `-w` watches, which auditd 3.1+ warns about (`Old style
+  watch rules are slower`) once per rule.
+- **Missing paths.** A rule naming a path the host doesn't have (`/etc/ufw` on a
+  box without UFW) is rejected by the kernel and aborts the rest of the file, so
+  those rules are skipped and reported instead of emitted.
+
+Exit code `0` means rules were verified loaded, not merely written. Ends with
+the `ausearch`/`aureport` commands for reading what it collects.
+**Log:** `/var/log/harden-auditd.log`
+
+---
+
+## audit-server.sh
+
+Lifecycle audit — verifies everything above is still present and *actually
+running* (e.g. SSH policy is read from the effective `sshd -T` output, not just
+the config file). Read-only and cron-friendly by default; every finding comes
+with the commands that fix it.
+
+```
+sudo ./audit-server.sh [--ssh-port 2222] [--user deploy] [--lynis] \
+     [--lynis-details] [--fix-script FILE] [--remediate [--dry-run]]
 ```
 
 | Option | Description |
@@ -202,23 +252,78 @@ sudo ./audit-server.sh [--ssh-port 2222] [--user deploy] [--lynis]
 | `--ssh-port <port>` | Expected SSH port (default 2222) |
 | `--user <name>` | Expected admin user — enables AllowUsers/group/key checks |
 | `--lynis` | Run a fresh Lynis scan instead of reading the last report |
+| `--lynis-details` | Print every Lynis warning **and** suggestion with its test ID and a remediation for each |
+| `--fix-script <path>` | Write the proposed commands to a review-before-you-run script (mode 700, nothing executed) |
+| `--remediate` | Apply the fixes classified `[auto]`. Off by default |
+| `--dry-run` | With `--remediate`, print what would run and execute nothing |
 
 Checks: sshd policy + listener, admin user + keys + root lock, UFW state and
 rules, fail2ban jail + ban count, CrowdSec engine/bouncer/decisions (if
 installed), unattended-upgrades + apt timers, chrony sync, swap + swappiness,
 AppArmor/SELinux state, auditd + rule count, sysctl spot checks, sensitive
 file permissions, Docker daemon hardening + containers exposing ports on all
-interfaces, pending security updates, reboot-required, Lynis hardening index
-(with staleness warning).
+interfaces, pending security updates, reboot-required, and the Lynis report
+itemised warning-by-warning.
 
-- Output: `[PASS]` / `[WARN]` / `[FAIL]` per check + counted summary.
+- Output: `[PASS]` / `[WARN]` / `[FAIL]` per check, then a **Remediation
+  guidance** section that repeats every WARN/FAIL with the exact commands, the
+  reason it matters, and the trade-off if the current state is deliberate.
 - **Exit code:** `0` = no failures, `1` = at least one FAIL — wire it into
-  monitoring.
+  monitoring. Reflects the state observed *before* any remediation.
 - **Container-aware:** inside an LXC it skips host-managed subsystems
   (chrony, swap, auditd, MAC, kernel sysctls) instead of reporting false
   failures. Works on Debian-family systemd hosts; for Alpine LXCs rely on the
   `harden-lxc.sh` summary.
+- **Proxmox-aware:** on a PVE host it accepts `rp_filter=2` (loose mode, which
+  bridged/asymmetric guest routing often needs) as a WARN rather than a FAIL,
+  and never proposes locking the root password automatically — `root@pam` is
+  the web-UI login.
 - **Log:** appends to `/var/log/server-audit.log`.
+
+### Remediation classes
+
+Every finding is tagged, and `--remediate` only touches the first class:
+
+| Class | Meaning |
+|---|---|
+| `[auto]` | Idempotent, cannot cost you remote access, no reboot — e.g. `chmod 600` on `sshd_config`, a missing UFW rule for the SSH port, a `sysctl` value, enabling an installed-but-stopped service, locking the root password |
+| `[manual]` | Printed only. Anything touching sshd config, firewall defaults, key material, the kernel cmdline, package upgrades, or needing a judgement call |
+
+**`--remediate` never installs software.** Deploying tooling (fail2ban,
+CrowdSec, auditd, Lynis, Docker) is `harden-server.sh`'s job; the auditor
+reports what is missing and fixes misconfiguration of what is already there.
+That rule is enforced at run time — a command that would install a package is
+refused even if a check is misclassified, and the finding is skipped whole
+rather than half-applied.
+
+```bash
+# see what would change, change nothing
+sudo ./audit-server.sh --ssh-port 2222 --user deploy --remediate --dry-run
+
+# apply the safe subset, then re-audit to confirm
+sudo ./audit-server.sh --ssh-port 2222 --user deploy --remediate
+sudo ./audit-server.sh --ssh-port 2222 --user deploy
+```
+
+### Reading the Lynis result
+
+`--lynis` gives you a hardening index; the index alone is not actionable, so the
+audit also itemises the report:
+
+- **Warnings** are always listed with their test ID, the finding text, and a
+  concrete fix.
+- **Suggestions** are listed as IDs only unless you pass `--lynis-details`,
+  which prints the full text plus a remediation for each.
+- Raw sources on the host: `/var/log/lynis-report.dat` (machine-readable
+  `warning[]=` / `suggestion[]=` lines) and `/var/log/lynis.log` (full
+  transcript of every test). `sudo lynis show details <TEST-ID>` explains any
+  single test.
+
+The index is a ratio of tests passed to tests attempted, not a grade. A host
+that deliberately declines suggestions (USB storage kept for backups, SSH
+forwarding kept for tunnels, no separate `/home` partition) will sit in the 70s
+and that can be the correct answer. Fix warnings first; treat suggestions as a
+menu.
 
 Weekly cron example:
 
@@ -249,6 +354,7 @@ flow:
 ```
 harden-server.sh   # VM / bare-metal hardening (bash, Debian/Ubuntu)
 harden-lxc.sh      # Proxmox LXC hardening (POSIX sh, Debian/Ubuntu/Alpine)
-audit-server.sh    # recurring read-only posture audit (bash, systemd hosts)
+harden-auditd.sh   # auditd ruleset only, standalone (bash, systemd hosts)
+audit-server.sh    # recurring posture audit + remediation guidance (bash, systemd)
 README.md
 ```

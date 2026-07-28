@@ -58,6 +58,26 @@ STEP=0
 section() { STEP=$((STEP + 1)); log ""; log "===== [$STEP] $* ====="; }
 usage() { grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -45; exit 1; }
 
+# ------------------------------------------------- full-session audit log ----
+# Re-exec piped through tee so every command's output is captured.
+# This MUST happen before the arg loop below, which shifts "$@" away to nothing.
+# --help and the root check are handled first so neither needs a log file.
+for _arg in "$@"; do
+    case "$_arg" in -h|--help) usage ;; esac
+done
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+
+if [ -z "${HARDEN_LXC_LOGGING:-}" ]; then
+    HARDEN_LXC_LOGGING=1; export HARDEN_LXC_LOGGING
+    touch "$LOG_FILE" && chmod 600 "$LOG_FILE"
+    RC_FILE=$(mktemp)
+    # set +e inside the subshell: without it errexit aborts before we can
+    # record the child's status, leaving RC empty and exit refusing it.
+    { set +e; "$0" "$@" 2>&1; echo $? > "$RC_FILE"; } | tee -a "$LOG_FILE"
+    RC=$(cat "$RC_FILE" 2>/dev/null || true); rm -f "$RC_FILE"
+    exit "${RC:-1}"
+fi
+
 # ------------------------------------------------------------------ args -----
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -69,12 +89,11 @@ while [ $# -gt 0 ]; do
         --allow-port)    EXTRA_PORTS="$EXTRA_PORTS $2"; shift 2 ;;
         --skip-firewall) DO_FIREWALL=0; shift ;;
         --skip-lynis)    RUN_LYNIS=0; shift ;;
-        -h|--help)       usage ;;
+        -h|--help)       usage ;;   # normally consumed by the pre-scan above
         *)               die "unknown argument: $1 (see --help)" ;;
     esac
 done
 
-[ "$(id -u)" -eq 0 ] || die "must run as root"
 [ -n "$NEW_USER" ]   || die "--user is required"
 [ -n "$PUBKEY" ]     || die "--pubkey or --pubkey-file is required (prevents SSH lockout)"
 echo "$NEW_USER" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || die "invalid username: $NEW_USER"
@@ -93,17 +112,6 @@ case "${ID:-}" in
     alpine)        OS=alpine ;;
     *)             die "unsupported distro: ${ID:-unknown} (Debian/Ubuntu/Alpine only)" ;;
 esac
-
-# ------------------------------------------------- full-session audit log ----
-# Re-exec piped through tee so every command's output is captured.
-if [ -z "${HARDEN_LXC_LOGGING:-}" ]; then
-    HARDEN_LXC_LOGGING=1; export HARDEN_LXC_LOGGING
-    touch "$LOG_FILE" && chmod 600 "$LOG_FILE"
-    RC_FILE=$(mktemp)
-    { "$0" "$@" 2>&1; echo $? > "$RC_FILE"; } | tee -a "$LOG_FILE"
-    RC=$(cat "$RC_FILE"); rm -f "$RC_FILE"
-    exit "$RC"
-fi
 
 log "harden-lxc.sh starting — os=$OS user=$NEW_USER ssh_port=$SSH_PORT firewall=$DO_FIREWALL lynis=$RUN_LYNIS extra_ports=${EXTRA_PORTS:-none}"
 log "full transcript: $LOG_FILE"
