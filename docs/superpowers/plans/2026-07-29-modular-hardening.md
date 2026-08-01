@@ -596,7 +596,52 @@ main() {
 
 Move `select_modules` before `validate_args` — Task 5 needs the selected set to decide which arguments are required.
 
-- [ ] **Step 5: Run tests**
+- [ ] **Step 5: Fix `--help`**
+
+`usage()` uses `grep '^#' "$0"`, which matches every comment in the file rather
+than the header block. The shebang is printed as `!/usr/bin/env bash` (the
+`# `-strip eats the `#` of `#!`), every `# ---- section ----` separator leaks in
+as trailing garbage, and `head -60` truncates the real help mid-sentence.
+`harden-lxc.sh:59` has the same bug with `head -45`; `audit-server.sh:70` uses a
+fixed `sed -n '2,47p'` range that is correct today but truncates as soon as the
+header grows.
+
+Replace in all three scripts — stop at the first non-comment line instead of
+guessing a line count, and exit 0, since asking for help is not an error:
+
+```bash
+usage() {
+    # Print the contiguous comment header, skipping the shebang and stopping at
+    # the first non-comment line so section separators do not leak in.
+    awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+    exit 0
+}
+```
+
+In `audit-server.sh` this replaces the inline `-h|--help` handler:
+
+```bash
+        -h|--help)  usage ;;
+```
+
+Add the new options to each script's comment header so they appear in `--help`:
+`--only`, `--skip`, `--list-modules`, `--dry-run`.
+
+- [ ] **Step 6: Test the help output**
+
+Append to `tests/test-modules.sh` before `finish`:
+
+```sh
+for f in harden-server.sh harden-lxc.sh audit-server.sh; do
+    H=$(sh "$REPO_ROOT/$f" --help 2>&1)
+    assert_rc           "$f --help exits 0"           0 $?
+    assert_not_contains "$f help has no shebang junk" "$H" "!/usr/bin/env"
+    assert_not_contains "$f help has no separators"   "$H" "-----------"
+    assert_contains     "$f help mentions --only"     "$H" -- "--only"
+done
+```
+
+- [ ] **Step 7: Run tests**
 
 ```bash
 sh tests/run-tests.sh
@@ -604,19 +649,20 @@ sh tests/run-tests.sh
 
 Expected: PASS.
 
-- [ ] **Step 6: Verify by hand**
+- [ ] **Step 8: Verify by hand**
 
 ```bash
 ./harden-server.sh --list-modules
+./harden-server.sh --help
 ```
 
-Expected: 20 rows, `crowdsec` and `docker` marked `off`, everything else `on`. No root required.
+Expected: 20 rows, `crowdsec` and `docker` marked `off`, everything else `on`, no root required. Help output is the header block alone — no `!/usr/bin/env bash` first line, no `------ config ---` trailer, not truncated.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
-git add harden-server.sh tests/test-modules.sh
-git commit -m "feat: add --only/--skip/--list-modules to harden-server.sh"
+git add harden-server.sh harden-lxc.sh audit-server.sh tests/test-modules.sh
+git commit -m "feat: add --only/--skip/--list-modules and fix --help output"
 ```
 
 ---
