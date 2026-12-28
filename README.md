@@ -75,6 +75,18 @@ sudo ./harden-server.sh --user <name> (--pubkey "<key>" | --pubkey-file <path>) 
 | `--crowdsec` | off | Install CrowdSec engine + firewall bouncer |
 | `--docker` | off | Install Docker CE + daemon hardening + docker-bench-security |
 | `--skip-lynis` | runs | Skip the final Lynis audit |
+| `--ufw-on-pve` | off | Let the UFW section run on a Proxmox VE host (skipped by default) |
+
+#### On a Proxmox VE host it deliberately does less
+
+If `/etc/pve` exists, three steps change — each of them would otherwise take the
+node off the network or out of its own web interface:
+
+| Step | Normal host | Proxmox VE host |
+|---|---|---|
+| Root password | `passwd -l root` | **left set** — `root@pam` authenticates against it, so locking it removes the web UI, `pvesh`, and your TOTP emergency login |
+| UFW | default deny + SSH + `--allow-port` | **skipped** unless `--ufw-on-pve` — the node's rules (8006/tcp from the management network, guest bridges, DNS, NFS exports) are not this script's to manage; `pve-firewall` is the native choice |
+| `rp_filter` | `1` (strict) | `2` (loose) — strict mode blackholes the asymmetric return paths of bridged guests, a second uplink, or WireGuard |
 
 ### What it configures
 
@@ -90,9 +102,12 @@ sudo ./harden-server.sh --user <name> (--pubkey "<key>" | --pubkey-file <path>) 
    admin user, MaxAuthTries 3, forwarding/X11 off. Removes cloud-init's
    password-auth drop-in. Config validated before restart.
 5. **UFW** — default deny incoming / allow outgoing; SSH port rate-limited
-   (`ufw limit`); allow-listed extra ports; logging on.
+   (`ufw limit`); allow-listed extra ports; logging on. Rules are **added, never
+   reset** — an existing rule the script doesn't know about is left alone.
+   Skipped entirely on a Proxmox VE host (see above).
 6. **fail2ban** — sshd jail on the custom port, 3 retries → 24h ban.
-7. **CrowdSec** *(optional)* — official repo, engine + iptables firewall
+7. **CrowdSec** *(optional)* — official packagecloud repo added with a signed
+   keyring (not `curl … | sh`), engine + iptables firewall
    bouncer (coexists with UFW), sshd/linux collections. Note: fail2ban and
    CrowdSec both watching sshd is harmless overlap; disable fail2ban if you
    prefer CrowdSec alone.
@@ -105,13 +120,20 @@ sudo ./harden-server.sh --user <name> (--pubkey "<key>" | --pubkey-file <path>) 
 11. **MAC** — AppArmor enabled with extra profiles (default). SELinux mode
     installs `selinux-basics` and activates it — **requires a reboot +
     filesystem relabel, starts permissive, and is not recommended on Ubuntu**.
-12. **auditd** — baseline ruleset: identity files, sudoers, SSH/PAM config,
-    privileged execs, module loading, time changes, network config,
-    firewall/fail2ban config, user file deletions.
-13. **Kernel/sysctl hardening** — rp_filter, syncookies, no
-    redirects/source-routing, ASLR, kptr/dmesg restriction, ptrace scope,
-    protected symlinks/FIFOs, suid_dumpable off; secure `/run/shm`; umask 027
-    and password-aging in `login.defs`; root password locked.
+12. **auditd** — delegates to [`harden-auditd.sh`](harden-auditd.sh), which must
+    sit next to this script. The ruleset lives in one place and one file only:
+    two scripts writing two rule files is what produced duplicate rules, a load
+    that aborts partway, and auditd failing to start at the *next* boot. A
+    `99-hardening.rules` left by an older version of this script is moved aside.
+    Called with `--no-conf`; run `harden-auditd.sh` directly if you also want the
+    log-retention and `--grub` tuning. Skipped inside a container.
+13. **Kernel/sysctl hardening** — rp_filter (strict, or loose on a PVE host),
+    syncookies, no redirects/source-routing, ASLR, kptr/dmesg restriction,
+    ptrace scope, protected symlinks/FIFOs, suid_dumpable off;
+    `noexec,nosuid,nodev` on **`/dev/shm`** (systemd mounts the real tmpfs
+    there — `/run/shm` is only a symlink to it, so an fstab entry for that path
+    does nothing); umask 027 and password-aging in `login.defs`; root password
+    locked (except on a PVE host).
 14. **Sensitive file permissions** — `/etc/shadow` & `gshadow` to
     `640 root:shadow` (CIS Debian benchmark — the shadow group is empty by
     default, so effectively root-only), `sshd_config` 600, `sudoers` 440,
@@ -158,6 +180,9 @@ root.
 | `--skip-firewall` | off | Skip the in-container firewall (use the Proxmox firewall) |
 | `--skip-lynis` | runs | Skip the Lynis audit |
 
+Like `harden-server.sh`, the firewall rules are added rather than reset, and the
+root password is left set if `/etc/pve` is visible inside the container.
+
 ### Per-distro behavior
 
 | Control | Debian/Ubuntu LXC | Alpine LXC |
@@ -198,7 +223,7 @@ box, a Docker/reverse-proxy host, a Proxmox node. It touches auditd and nothing
 else, and it does not install packages.
 
 ```
-sudo ./harden-auditd.sh [--quiet-rules] [--immutable] [--no-conf] [--dry-run] [--revert]
+sudo ./harden-auditd.sh [--quiet-rules] [--immutable] [--no-conf] [--grub] [--dry-run] [--revert]
 ```
 
 | Option | Description |
@@ -206,16 +231,40 @@ sudo ./harden-auditd.sh [--quiet-rules] [--immutable] [--no-conf] [--dry-run] [-
 | `--quiet-rules` | Omit the two high-volume rules (`execve` privilege escalation, user file deletions) — use on busy container/CI hosts |
 | `--immutable` | Append `-e 2`: rules cannot change until reboot. Use once the ruleset is stable |
 | `--no-conf` | Don't touch `/etc/audit/auditd.conf` (rules only) |
+| `--grub` | Add `audit=1 audit_backlog_limit=8192` to the kernel command line, so events generated *before* auditd starts are buffered instead of counted as `lost`. Writes a GRUB drop-in; takes effect after a **reboot** |
 | `--dry-run` | Print the ruleset and a diff against the current file; write nothing |
 | `--revert` | Remove the installed rules file and reload |
 
 Writes `/etc/audit/rules.d/hardening.rules` (backing up any previous copy) with
 watches on identity files, sudoers, sshd config, PAM, login records, privileged
-commands, module loading, time changes, network config, and firewall/security
-tooling config. Also raises audit log retention to 5 × 50 MB, since Debian's
-stock 5 × 8 MB is a few hours on a busy host.
+commands, module loading, time changes, network config, firewall/security
+tooling config, the persistence locations you'd hunt in an incident (systemd
+units, cron, `ld.so.preload`/`ld.so.conf.d`, root's `authorized_keys`), and
+`/etc/pve` guest configs on a Proxmox node. Also raises audit log retention to
+5 × 50 MB, since Debian's stock 5 × 8 MB is a few hours on a busy host, and the
+kernel backlog to 16384.
 
-Three things it handles that a hand-rolled `augenrules --load` does not:
+Coverage details worth knowing:
+
+- **32-bit syscalls too.** Every syscall rule is emitted for `arch=b32` as well
+  as `b64` on x86 — calling the 32-bit entry point is a standard way past rules
+  written only for 64-bit. Other architectures get `b64` only, because a kernel
+  without `CONFIG_COMPAT` *rejects* a `b32` rule, and one rejection aborts the
+  rest of the file.
+- **Module loading by syscall, not just by binary.** Watching `insmod` /
+  `modprobe` misses anyone who calls `init_module` / `finit_module` /
+  `delete_module` directly, so both are covered.
+- **Real paths.** Every path is resolved with `readlink -f` first: on Debian
+  12/13 `/bin` and `/sbin` are symlinks into `/usr`, and the kernel matches the
+  real path — a watch on `/bin/su` would never fire. Rules that collapse onto
+  the same target after resolving (`insmod`, `rmmod` and `modprobe` are all one
+  `kmod` binary) are de-duplicated, because the kernel refuses a duplicate rule
+  and aborts everything after it.
+- **Debian 13 login records.** `lastlog` and `wtmp` were replaced by lastlog2
+  and wtmpdb, so `/var/lib/lastlog/lastlog2.db` and `/var/lib/wtmpdb/wtmp.db`
+  are watched alongside the old paths; whichever exists is used.
+
+Four things it handles that a hand-rolled `augenrules --load` does not:
 
 - **The "No change" trap.** `augenrules` only reloads when its generated output
   differs from `/etc/audit/audit.rules`. On a stock Debian box `rules.d/audit.rules`
@@ -228,6 +277,13 @@ Three things it handles that a hand-rolled `augenrules --load` does not:
 - **Missing paths.** A rule naming a path the host doesn't have (`/etc/ufw` on a
   box without UFW) is rejected by the kernel and aborts the rest of the file, so
   those rules are skipped and reported instead of emitted.
+- **Partial loads.** A load that stops at a bad rule is a **failure**, not a
+  note: `augenrules`' exit code is honoured, and the kernel's rule count is
+  compared with the file's. This is the trap that bites later — the script used
+  to exit 0 while leaving `audit-rules.service` to fail at the next boot. It
+  also warns when another file in `/etc/audit/rules.d` defines rules or its own
+  `-D`/`-b`/`-f`, since everything there is concatenated into one ruleset and a
+  duplicate aborts the load.
 
 Exit code `0` means rules were verified loaded, not merely written. Ends with
 the `ausearch`/`aureport` commands for reading what it collects.
@@ -274,10 +330,10 @@ itemised warning-by-warning.
   (chrony, swap, auditd, MAC, kernel sysctls) instead of reporting false
   failures. Works on Debian-family systemd hosts; for Alpine LXCs rely on the
   `harden-lxc.sh` summary.
-- **Proxmox-aware:** on a PVE host it accepts `rp_filter=2` (loose mode, which
-  bridged/asymmetric guest routing often needs) as a WARN rather than a FAIL,
-  and never proposes locking the root password automatically — `root@pam` is
-  the web-UI login.
+- **Proxmox-aware:** on a PVE host `rp_filter=2` (loose mode, which
+  bridged/asymmetric guest routing needs) passes as OK rather than being
+  flagged, and locking the root password is never applied automatically —
+  `root@pam` is the web-UI login.
 - **Log:** appends to `/var/log/server-audit.log`.
 
 ### Remediation classes
@@ -356,5 +412,15 @@ harden-server.sh   # VM / bare-metal hardening (bash, Debian/Ubuntu)
 harden-lxc.sh      # Proxmox LXC hardening (POSIX sh, Debian/Ubuntu/Alpine)
 harden-auditd.sh   # auditd ruleset only, standalone (bash, systemd hosts)
 audit-server.sh    # recurring posture audit + remediation guidance (bash, systemd)
+test/
+  harden-auditd.test.sh   # stubbed self-check: no root, no kernel, no /etc
 README.md
+```
+
+Run the auditd self-check on any Linux box before you push a rule change — it
+stubs `auditctl`/`augenrules` and asserts that a partial load fails and that the
+ruleset has no duplicate rules:
+
+```bash
+./test/harden-auditd.test.sh
 ```

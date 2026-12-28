@@ -218,7 +218,7 @@ Authenticator / Duo), disable it:
 $SSH_RELOAD"
 
     if [[ -n "$ADMIN_USER" ]]; then
-        echo "$SSHD_T" | grep -qiE "^allowusers .*\b$ADMIN_USER\b" \
+        grep -qiE "^allowusers .*\b$ADMIN_USER\b" <<<"$SSHD_T" \
             && ok "AllowUsers restricted to include $ADMIN_USER" \
             || warn "AllowUsers does not list $ADMIN_USER (or is unset)" \
 "Without AllowUsers, every account with a shell and a key can log in.
@@ -229,7 +229,7 @@ locks it out:
 $SSH_RELOAD"
     fi
 
-    ss -tlnp 2>/dev/null | grep -q ":${SSH_PORT} " \
+    grep -q ":${SSH_PORT} " <<<"$(ss -tlnp 2>/dev/null)" \
         && ok "sshd is listening on port $SSH_PORT" \
         || bad "nothing listening on port $SSH_PORT" \
 "sshd is running but not bound where expected — usually a stale config, a
@@ -253,7 +253,7 @@ if [[ -n "$ADMIN_USER" ]]; then
     hdr "Admin user: $ADMIN_USER"
     if id "$ADMIN_USER" &>/dev/null; then
         ok "user exists"
-        id -nG "$ADMIN_USER" | grep -qw sudo \
+        grep -qw sudo <<<"$(id -nG "$ADMIN_USER")" \
             && ok "member of sudo group" \
             || bad "NOT in sudo group" \
 "With root SSH login disabled, this account cannot escalate — you are one
@@ -289,7 +289,7 @@ password, so locking it can lock you out of the web UI and 'pvesh'. Prefer
 creating a separate PVE user with TFA and leaving the root password set, or
 verify web-UI access with an alternative admin user first."
     fi
-    passwd -S root 2>/dev/null | awk '{print $2}' | grep -q '^L' \
+    [[ "$(passwd -S root 2>/dev/null | awk '{print $2}')" == L* ]] \
         && ok "root account password is locked" \
         || warn "root account password is NOT locked" \
 "A root password is a credential you are not rotating and not monitoring;
@@ -307,7 +307,7 @@ fi
 hdr "Firewall (UFW)"
 if command -v ufw >/dev/null; then
     UFW_STATUS=$(ufw status verbose 2>/dev/null)
-    echo "$UFW_STATUS" | grep -q "Status: active" \
+    grep -q "Status: active" <<<"$UFW_STATUS" \
         && ok "UFW is active" \
         || bad "UFW is NOT active" \
 "Every listening service is exposed. Add the SSH rule FIRST, then enable —
@@ -315,7 +315,7 @@ if command -v ufw >/dev/null; then
 \$ sudo ufw limit ${SSH_PORT}/tcp comment 'SSH'
 \$ sudo ufw --force enable
 \$ sudo ufw status verbose"
-    echo "$UFW_STATUS" | grep -q "deny (incoming)" \
+    grep -q "deny (incoming)" <<<"$UFW_STATUS" \
         && ok "default deny incoming" \
         || bad "default incoming policy is not deny" \
 "An allow-by-default firewall protects nothing. Confirm your allow rules
@@ -323,7 +323,7 @@ cover everything you need (\`sudo ufw status numbered\`), then:
 \$ sudo ufw default deny incoming
 \$ sudo ufw default allow outgoing
 \$ sudo ufw reload"
-    echo "$UFW_STATUS" | grep -qE "^${SSH_PORT}/tcp\s+(LIMIT|ALLOW)" \
+    grep -qE "^${SSH_PORT}/tcp\s+(LIMIT|ALLOW)" <<<"$UFW_STATUS" \
         && ok "SSH port ${SSH_PORT}/tcp is allowed/rate-limited" \
         || bad "no UFW rule for ${SSH_PORT}/tcp" \
 "You are currently reachable only because of a stale connection or a
@@ -332,7 +332,7 @@ higher-precedence rule — a 'ufw reload' could lock you out:
 \$ sudo ufw status numbered
 'limit' rate-limits to 6 connections/30s per source; use 'allow' if a
 backup/CI job opens many parallel SSH sessions." auto
-    echo "$UFW_STATUS" | grep -qiE "Logging: on" \
+    grep -qiE "Logging: on" <<<"$UFW_STATUS" \
         && ok "UFW logging enabled" \
         || warn "UFW logging is off" \
 "Without logs you cannot tell a scan from an outage after the fact:
@@ -398,7 +398,7 @@ Then confirm it is parsing logs: 'sudo cscli metrics'; on failure read
 'sudo journalctl -u crowdsec -n 50 --no-pager'." auto
     # Only offer to start the bouncer if its unit is already installed; the
     # auditor never installs the package.
-    if systemctl list-unit-files 'crowdsec-firewall-bouncer*' 2>/dev/null | grep -q crowdsec-firewall-bouncer; then
+    if grep -q crowdsec-firewall-bouncer <<<"$(systemctl list-unit-files 'crowdsec-firewall-bouncer*' 2>/dev/null)"; then
         BOUNCER_FIX="The unit is installed but not running:
 \$ sudo systemctl enable --now crowdsec-firewall-bouncer
 \$ sudo cscli bouncers list"
@@ -682,25 +682,30 @@ check_sysctl net.ipv4.conf.all.accept_redirects 0 \
 RP_FILTER=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null)
 case "$RP_FILTER" in
     1) ok "net.ipv4.conf.all.rp_filter = 1 (strict)" ;;
-    2) warn "net.ipv4.conf.all.rp_filter = 2 (loose) — hardening baseline sets 1" \
+    2) if (( IS_PVE )); then
+           ok "net.ipv4.conf.all.rp_filter = 2 (loose) — correct on a Proxmox VE host"
+       else
+       warn "net.ipv4.conf.all.rp_filter = 2 (loose) — hardening baseline sets 1" \
 "Loose mode only drops packets with no route back at all; strict mode also drops
 packets arriving on the 'wrong' interface, which is the anti-spoofing behaviour
 the baseline wants. 2 is Debian's default (/usr/lib/sysctl.d/50-default.conf),
 so seeing it means /etc/sysctl.d/99-hardening.conf is absent or overridden:
 grep -rn rp_filter /etc/sysctl.conf /etc/sysctl.d/ /usr/lib/sysctl.d/
-$( (( IS_PVE )) && echo "This is a Proxmox VE host — KEEP 2 if any guest uses asymmetric routing, a
-second uplink, or a VPN/SDN bridge; strict mode silently blackholes those
-return paths. On a single-bridge host, 1 is safe." || echo "Keep 2 if this host has multiple uplinks, VPN tunnels, or bridges with
-asymmetric return paths; otherwise move to 1." )
+Keep 2 if this host has multiple uplinks, VPN tunnels, or bridges with
+asymmetric return paths; otherwise move to 1.
 When you have confirmed the routing is symmetric:
 \$ sudo touch $SYSCTL_FIX && sudo chmod 644 $SYSCTL_FIX
 \$ printf 'net.ipv4.conf.all.rp_filter = 1\nnet.ipv4.conf.default.rp_filter = 1\n' | sudo tee -a $SYSCTL_FIX
 \$ sudo sysctl --system >/dev/null && sysctl -n net.ipv4.conf.all.rp_filter
-Test connectivity to every guest/network before you log out." ;;
-    *) bad "net.ipv4.conf.all.rp_filter = ${RP_FILTER:-unset}, expected 1" \
+Test connectivity to every guest/network before you log out."
+       fi ;;
+    *) # On a PVE host the fix is 2, not 1: strict mode blackholes the return
+       # path of bridged guests, a second uplink or a VPN.
+       RP_WANT=$(( IS_PVE ? 2 : 1 ))
+       bad "net.ipv4.conf.all.rp_filter = ${RP_FILTER:-unset}, expected $RP_WANT" \
 "0 disables reverse-path filtering entirely — the host will accept obviously
 spoofed source addresses.
-$(sysctl_remedy net.ipv4.conf.all.rp_filter 1)" auto ;;
+$(sysctl_remedy net.ipv4.conf.all.rp_filter "$RP_WANT")" auto ;;
 esac
 
 if (( IS_CONTAINER )); then
@@ -794,7 +799,7 @@ $DOCKER_RESTART"
 $DOCKER_RESTART"
         fi
         if [[ -n "$ADMIN_USER" ]]; then
-            id -nG "$ADMIN_USER" 2>/dev/null | grep -qw docker \
+            grep -qw docker <<<"$(id -nG "$ADMIN_USER" 2>/dev/null)" \
                 && ok "$ADMIN_USER is in the docker group" \
                 || warn "$ADMIN_USER is not in the docker group" \
 "Informational: without it, $ADMIN_USER must prefix every docker command with

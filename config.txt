@@ -1,2 +1,0 @@
-sudo ./harden-server.sh -- user mkv -- pubkey ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFwlYeEwmYDI4APuk3yvTE50A5fwZdHF7tyeVtkoiHtj sleestak --allow-port 443/tcp --crowdsec --docker
-sudo ./audit-server.sh --ssh-port 2222 --user mkv --lynis
