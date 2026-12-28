@@ -26,6 +26,16 @@
 #                         to the docker group, apply daemon.json hardening, and run
 #                         docker-bench-security
 #   --skip-lynis          skip the Lynis security audit at the end
+#   --ufw-on-pve          allow the UFW section to run on a Proxmox VE host
+#                         (refused by default — see below)
+#
+# On a Proxmox VE host (/etc/pve present) this script deliberately does LESS:
+#   * the root password is NOT locked — 'root@pam' is the web-UI login
+#   * UFW is skipped unless --ufw-on-pve: the node's own rules (8006, the
+#     management network, guest bridges) are not ours to manage. pve-firewall
+#     is the native choice there.
+#   * rp_filter stays at 2 (loose) — strict mode blackholes the asymmetric
+#     return paths of bridged guests, a second uplink or a VPN.
 #
 # What it does:
 #    1. apt update / full-upgrade / autoremove
@@ -66,6 +76,7 @@ MAC_MODE="apparmor"     # apparmor | selinux | off
 INSTALL_CROWDSEC=0
 INSTALL_DOCKER=0
 RUN_LYNIS=1
+UFW_ON_PVE=0
 LOG_FILE="/var/log/harden-server.log"
 
 # ------------------------------------------------------------------ helpers --
@@ -76,7 +87,7 @@ STEP=0
 section() { STEP=$((STEP + 1)); log ""; log "===== [$STEP] $* ====="; }
 
 usage() {
-    grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -60
+    awk 'NR>1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
     exit 1
 }
 
@@ -94,6 +105,7 @@ while [[ $# -gt 0 ]]; do
         --crowdsec)    INSTALL_CROWDSEC=1; shift ;;
         --docker)      INSTALL_DOCKER=1; shift ;;
         --skip-lynis)  RUN_LYNIS=0; shift ;;
+        --ufw-on-pve)  UFW_ON_PVE=1; shift ;;
         -h|--help)     usage ;;
         *)             die "unknown argument: $1 (see --help)" ;;
     esac
@@ -103,7 +115,7 @@ done
 [[ -n "$NEW_USER" ]] || die "--user is required"
 [[ -n "$PUBKEY" ]]   || die "--pubkey or --pubkey-file is required (prevents SSH lockout)"
 [[ "$NEW_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid username: $NEW_USER"
-echo "$PUBKEY" | grep -qE '^(ssh-(rsa|ed25519)|ecdsa-sha2) ' \
+grep -qE '^(ssh-(rsa|ed25519)|ecdsa-sha2) ' <<<"$PUBKEY" \
     || die "supplied key does not look like an OpenSSH public key"
 [[ "$SWAP_MODE" =~ ^(auto|off|[0-9]+[MG])$ ]] \
     || die "invalid --swap value: $SWAP_MODE (use auto, off, or a size like 2G / 512M)"
@@ -114,6 +126,12 @@ command -v apt-get >/dev/null || die "this script targets Debian/Ubuntu (apt)"
 [[ "${ID:-}" =~ ^(debian|ubuntu)$ || "${ID_LIKE:-}" =~ debian ]] \
     || die "unsupported distro: ${ID:-unknown} (Debian/Ubuntu only)"
 
+# Proxmox VE host: root@pam is the web-UI credential, the node owns its own
+# firewall rules, and guest bridges route asymmetrically. Three steps below
+# behave differently because of it.
+IS_PVE=0
+[[ -d /etc/pve ]] && IS_PVE=1
+
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a       # never prompt to restart services during upgrades
 
@@ -121,7 +139,7 @@ export NEEDRESTART_MODE=a       # never prompt to restart services during upgrad
 # Every command's stdout AND stderr from here on is captured to $LOG_FILE.
 touch "$LOG_FILE" && chmod 600 "$LOG_FILE"
 exec > >(tee -a "$LOG_FILE") 2>&1
-log "harden-server.sh starting — args: user=$NEW_USER ssh_port=$SSH_PORT swap=$SWAP_MODE mac=$MAC_MODE crowdsec=$INSTALL_CROWDSEC docker=$INSTALL_DOCKER lynis=$RUN_LYNIS extra_ports=${EXTRA_PORTS[*]:-none}"
+log "harden-server.sh starting — args: user=$NEW_USER ssh_port=$SSH_PORT swap=$SWAP_MODE mac=$MAC_MODE pve=$IS_PVE crowdsec=$INSTALL_CROWDSEC docker=$INSTALL_DOCKER lynis=$RUN_LYNIS extra_ports=${EXTRA_PORTS[*]:-none}"
 log "full transcript: $LOG_FILE"
 
 # --------------------------------------------------------- update / upgrade --
@@ -181,7 +199,6 @@ install -d -m 755 /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/99-hardening.conf <<EOF
 # Managed by harden-server.sh
 Port $SSH_PORT
-Protocol 2
 
 PermitRootLogin no
 AllowUsers $NEW_USER
@@ -218,16 +235,31 @@ systemctl restart ssh 2>/dev/null || systemctl restart sshd
 
 # --------------------------------------------------------- UFW firewall ------
 section "Configuring UFW (default deny incoming)"
-ufw --force reset >/dev/null
-ufw default deny incoming
-ufw default allow outgoing
-ufw limit "${SSH_PORT}/tcp" comment 'SSH (rate-limited)'
-for p in "${EXTRA_PORTS[@]:-}"; do
-    [[ -n "$p" ]] && ufw allow "$p"
-done
-ufw logging on
-ufw --force enable
-ufw status verbose
+# NOTE: no 'ufw reset' here. Reset deletes every existing rule, and this script
+# only knows about SSH and --allow-port — on a host that already serves anything
+# else (a web UI, DNS, an NFS export, a second bridge) a reset silently cuts it
+# off. 'ufw default'/'ufw limit'/'ufw allow' are each idempotent on their own:
+# an existing rule is left alone, a missing one is added.
+if (( IS_PVE )) && (( ! UFW_ON_PVE )); then
+    log "Proxmox VE host detected — SKIPPING the UFW section."
+    log "  This node's firewall almost certainly carries rules this script does not"
+    log "  know about (8006/tcp for the web UI from the management network, guest"
+    log "  bridges, DNS, NFS exports). Enabling a default-deny policy that allows"
+    log "  only ${SSH_PORT}/tcp would cut them off."
+    log "  Use the built-in pve-firewall, or re-run with --ufw-on-pve once you have"
+    log "  listed every port the node needs in --allow-port and verified them with"
+    log "  'ufw status numbered' BEFORE the policy takes effect."
+else
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw limit "${SSH_PORT}/tcp" comment 'SSH (rate-limited)'
+    for p in "${EXTRA_PORTS[@]:-}"; do
+        [[ -n "$p" ]] && ufw allow "$p"
+    done
+    ufw logging on
+    ufw --force enable
+    ufw status verbose
+fi
 
 # --------------------------------------------------------- fail2ban ----------
 section "Configuring fail2ban"
@@ -250,9 +282,19 @@ systemctl restart fail2ban
 # --------------------------------------------------------- CrowdSec (opt) ----
 if [[ $INSTALL_CROWDSEC -eq 1 ]]; then
     section "Installing CrowdSec + firewall bouncer"
-    # Add the official CrowdSec apt repository (skipped if already present)
-    if ! ls /etc/apt/sources.list.d/crowdsec* &>/dev/null; then
-        curl -s https://install.crowdsec.net | sh
+    # Add the official CrowdSec apt repository with a signed keyring. The
+    # upstream 'curl https://install.crowdsec.net | sh' shortcut runs an
+    # unreviewed remote script as root — the same thing this baseline refuses
+    # to do for Docker.
+    CS_KEYRING=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg
+    if [[ ! -f /etc/apt/sources.list.d/crowdsec_crowdsec.list ]]; then
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey \
+            | gpg --dearmor --yes -o "$CS_KEYRING"
+        chmod a+r "$CS_KEYRING"
+        echo "deb [signed-by=$CS_KEYRING] https://packagecloud.io/crowdsec/crowdsec/${ID} ${VERSION_CODENAME} main" \
+            > /etc/apt/sources.list.d/crowdsec_crowdsec.list
+        apt-get update -y
     fi
     apt-get install -y crowdsec crowdsec-firewall-bouncer-iptables
     # Baseline collections (sshd/linux are normally auto-installed; be explicit)
@@ -368,63 +410,51 @@ esac
 
 # --------------------------------------------------------- auditd ------------
 section "Enabling auditd with baseline rules"
-cat > /etc/audit/rules.d/hardening.rules <<'EOF'
-## Baseline audit rules (harden-server.sh)
--D
--b 8192
--f 1
-
-# Identity and privilege files
--w /etc/passwd -p wa -k identity
--w /etc/shadow -p wa -k identity
--w /etc/group -p wa -k identity
--w /etc/gshadow -p wa -k identity
--w /etc/sudoers -p wa -k sudoers
--w /etc/sudoers.d/ -p wa -k sudoers
-
-# SSH and PAM configuration
--w /etc/ssh/sshd_config -p wa -k sshd
--w /etc/ssh/sshd_config.d/ -p wa -k sshd
--w /etc/pam.d/ -p wa -k pam
-
-# Login records
--w /var/log/faillog -p wa -k logins
--w /var/log/lastlog -p wa -k logins
-
-# Privileged command execution
--a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k privilege_escalation
--w /usr/bin/sudo -p x -k priv_cmd
--w /bin/su -p x -k priv_cmd
-
-# Module loading and time changes
--w /sbin/insmod -p x -k modules
--w /sbin/rmmod -p x -k modules
--w /sbin/modprobe -p x -k modules
--a always,exit -F arch=b64 -S adjtimex,settimeofday -k time_change
-
-# Network environment changes
--w /etc/hosts -p wa -k network
--w /etc/network/ -p wa -k network
-
-# Firewall and security tooling configuration
--w /etc/ufw/ -p wa -k firewall
--w /etc/fail2ban/ -p wa -k fail2ban
--w /etc/audit/ -p wa -k auditconfig
-
-# File deletions by users
--a always,exit -F arch=b64 -S unlink,unlinkat,rename,renameat -F auid>=1000 -F auid!=unset -k delete
-EOF
-augenrules --load || true
-systemctl enable --now auditd
-log "auditd rules loaded: $(auditctl -l 2>/dev/null | wc -l)"
+# The ruleset lives in harden-auditd.sh and nowhere else. Keeping a second copy
+# here is what produced duplicate rules in /etc/audit/rules.d: two files, two
+# syntaxes, and a load that aborts partway — which makes auditd fail at the NEXT
+# boot, long after this script reported success.
+AUDITD_SCRIPT="$(dirname "$(readlink -f "$0")")/harden-auditd.sh"
+if systemd-detect-virt --container --quiet 2>/dev/null; then
+    log "container detected — the kernel audit subsystem is not namespaced;"
+    log "  run harden-auditd.sh on the host instead. Skipping."
+elif [[ -r "$AUDITD_SCRIPT" ]]; then
+    # Older versions of THIS script wrote their own ruleset; remove it so the
+    # two do not fight.
+    STALE=/etc/audit/rules.d/99-hardening.rules
+    if [[ -f "$STALE" ]]; then
+        # Renamed, not deleted: augenrules only reads *.rules, so this takes it
+        # out of the compiled set while leaving the contents to look at.
+        mv "$STALE" "${STALE}.disabled-by-harden-server"
+        log "moved aside stale ruleset $STALE (written by an older harden-server.sh)"
+    fi
+    bash "$AUDITD_SCRIPT" --no-conf \
+        || die "harden-auditd.sh failed — fix auditd before relying on this host's
+       audit trail, then re-run: $AUDITD_SCRIPT"
+else
+    log "WARNING: harden-auditd.sh not found next to this script — auditd is"
+    log "         installed but has NO rules. Copy it over and run:"
+    log "           sudo ./harden-auditd.sh"
+fi
 
 # --------------------------------------------------------- sysctl & misc -----
 section "Applying sysctl, shared-memory, and login policy hardening"
 
-cat > /etc/sysctl.d/99-hardening.conf <<'EOF'
+# rp_filter: 1 = strict, 2 = loose. Strict drops any packet arriving on an
+# interface the reply would not leave by, which breaks asymmetric routing —
+# bridged guests, a second uplink, WireGuard. Debian's own default is 2.
+if (( IS_PVE )); then
+    RP_FILTER_MODE=2
+    log "Proxmox VE host — setting rp_filter=2 (loose); strict mode blackholes"
+    log "  the return path of bridged guests, a second uplink or a VPN"
+else
+    RP_FILTER_MODE=1
+fi
+
+cat > /etc/sysctl.d/99-hardening.conf <<EOF
 # --- Network hardening ---
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.rp_filter = $RP_FILTER_MODE
+net.ipv4.conf.default.rp_filter = $RP_FILTER_MODE
 net.ipv4.tcp_syncookies = 1
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
@@ -458,10 +488,16 @@ vm.vfs_cache_pressure = 50
 EOF
 sysctl --system >/dev/null
 
-# Secure shared memory
-if ! grep -q '/run/shm' /etc/fstab; then
-    echo "tmpfs /run/shm tmpfs defaults,noexec,nosuid,nodev 0 0" >> /etc/fstab
+# Secure shared memory. /run/shm is a leftover from pre-systemd layouts: systemd
+# mounts the real tmpfs at /dev/shm and /run/shm is only a symlink to it, so an
+# fstab entry for /run/shm changes nothing. Mount options have to name /dev/shm,
+# and the running mount needs an explicit remount to pick them up.
+if ! grep -qE '^[^#]*[[:space:]]/dev/shm[[:space:]]' /etc/fstab; then
+    echo "tmpfs /dev/shm tmpfs defaults,noexec,nosuid,nodev 0 0" >> /etc/fstab
 fi
+mount -o remount /dev/shm 2>/dev/null \
+    || log "WARNING: could not remount /dev/shm — options apply after a reboot"
+sed -ri '\|^tmpfs[[:space:]]+/run/shm[[:space:]]|d' /etc/fstab
 
 # Tighten default umask and password aging for future accounts
 sed -ri 's/^UMASK\s+.*/UMASK           027/' /etc/login.defs
@@ -469,8 +505,16 @@ sed -ri 's/^PASS_MAX_DAYS\s+.*/PASS_MAX_DAYS   365/' /etc/login.defs
 sed -ri 's/^PASS_MIN_DAYS\s+.*/PASS_MIN_DAYS   1/' /etc/login.defs
 sed -ri 's/^PASS_WARN_AGE\s+.*/PASS_WARN_AGE   14/' /etc/login.defs
 
-# Lock the root account password (console recovery still possible via provider)
-passwd -l root >/dev/null || true
+# Lock the root account password (console recovery still possible via provider).
+# NOT on a Proxmox VE node: 'root@pam' authenticates against this very password,
+# so locking it takes away the web UI, 'pvesh', and the TOTP-protected emergency
+# login with it.
+if (( IS_PVE )); then
+    log "Proxmox VE host — NOT locking the root password (root@pam is the web-UI login)."
+    log "  Create a separate PVE user with TFA if you want to retire root@pam."
+else
+    passwd -l root >/dev/null || true
+fi
 
 # --------------------------------------------------------- file permissions --
 section "Tightening permissions on sensitive files"
@@ -568,7 +612,11 @@ log " Hardening complete. Full transcript: $LOG_FILE"
 log ""
 log "   New admin user : $NEW_USER (sudo$( [[ $INSTALL_DOCKER -eq 1 ]] && echo ", docker" ))"
 log "   SSH            : port $SSH_PORT, public-key auth ONLY, root login disabled"
-log "   Firewall       : UFW default deny incoming; allowed: ${SSH_PORT}/tcp ${EXTRA_PORTS[*]:-}"
+if (( IS_PVE )) && (( ! UFW_ON_PVE )); then
+    log "   Firewall       : UFW SKIPPED (Proxmox VE host) — use pve-firewall"
+else
+    log "   Firewall       : UFW default deny incoming; allowed: ${SSH_PORT}/tcp ${EXTRA_PORTS[*]:-}"
+fi
 log "   fail2ban       : sshd jail active (3 retries -> 24h ban)"
 [[ $INSTALL_CROWDSEC -eq 1 ]] && log "   CrowdSec       : engine + firewall bouncer active"
 log "   Updates        : unattended security upgrades enabled"
@@ -579,7 +627,8 @@ else
     log "   Swap           : none created (mode: $SWAP_MODE) — swappiness=10, vfs_cache_pressure=50"
 fi
 [[ "$MAC_MODE" != "off" ]] && log "   MAC            : $MAC_MODE"
-log "   Auditing       : auditd running with baseline rules"
+log "   Auditing       : auditd rules installed by harden-auditd.sh"
+(( IS_PVE )) && log "   Proxmox VE     : root password left set, rp_filter=2" 
 log "   File perms     : /etc/shadow, sshd_config, sudoers, grub.cfg tightened"
 [[ $INSTALL_DOCKER -eq 1 ]] && log "   Docker         : CE installed, daemon.json hardened, bench log: /var/log/docker-bench.log"
 [[ $RUN_LYNIS -eq 1 ]] && log "   Lynis          : hardening index ${HARDENING_INDEX:-?}/100 (see /var/log/lynis.log)"

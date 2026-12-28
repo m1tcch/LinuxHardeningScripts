@@ -56,7 +56,7 @@ log() { echo "[$(date '+%F %T')] $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 STEP=0
 section() { STEP=$((STEP + 1)); log ""; log "===== [$STEP] $* ====="; }
-usage() { grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -45; exit 1; }
+usage() { awk 'NR>1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 1; }
 
 # ------------------------------------------------- full-session audit log ----
 # Re-exec piped through tee so every command's output is captured.
@@ -206,7 +206,6 @@ fi
 cat > /etc/ssh/sshd_config.d/99-hardening.conf <<EOF
 # Managed by harden-lxc.sh
 Port $SSH_PORT
-Protocol 2
 
 PermitRootLogin no
 AllowUsers $NEW_USER
@@ -250,8 +249,10 @@ if [ "$DO_FIREWALL" -eq 1 ]; then
     section "Configuring firewall (default deny incoming)"
     FIREWALL_OK=0
     if [ "$OS" = debian ]; then
-        if ufw --force reset >/dev/null 2>&1 \
-           && ufw default deny incoming >/dev/null \
+        # No 'ufw reset': it deletes every rule already on this host, and all
+        # this script knows about is SSH and --allow-port. Each command below is
+        # idempotent by itself — an existing rule is kept, a missing one added.
+        if ufw default deny incoming >/dev/null \
            && ufw default allow outgoing >/dev/null \
            && ufw limit "${SSH_PORT}/tcp" >/dev/null; then
             for p in $EXTRA_PORTS; do ufw allow "$p" >/dev/null; done
@@ -436,9 +437,15 @@ harden_perm /etc/sudoers          440 root:root
 harden_perm /etc/crontab          600 root:root
 harden_perm /etc/crontabs/root    600 root:root
 
-# Lock the root password — access is via the sudo user or 'pct enter' from the host
-passwd -l root >/dev/null 2>&1 || true
-log "root password locked (use 'pct enter <ctid>' from the Proxmox host for recovery)"
+# Lock the root password — access is via the sudo user or 'pct enter' from the
+# host. Skipped where /etc/pve exists: there the root password is the 'root@pam'
+# web-UI credential, and locking it locks you out of the interface.
+if [ -d /etc/pve ]; then
+    log "/etc/pve present — NOT locking the root password (it is the root@pam login)"
+else
+    passwd -l root >/dev/null 2>&1 || true
+    log "root password locked (use 'pct enter <ctid>' from the Proxmox host for recovery)"
+fi
 
 # --------------------------------------------------------- Lynis (optional) --
 LYNIS_INDEX=""
